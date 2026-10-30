@@ -15,8 +15,10 @@ Plan workbook:
 - ``Issues``: findings that need a decision. Informational.
 """
 
+import fnmatch
 import hashlib
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -107,6 +109,8 @@ class Plan:
     source_hash: str
     tool_version: str
     namespace: str = ""
+    ignored_columns: str = ""
+    ignored_gaps: int = 0
     edits: list[Edit] = field(default_factory=list)
     gaps: list[Gap] = field(default_factory=list)
     issues: list[IssueRow] = field(default_factory=list)
@@ -174,8 +178,12 @@ def occurrences(ws, cols: dict[str, int]) -> dict[int, int]:
     return result
 
 
-def compute_plan(src: Path, namespace: str | None = None) -> tuple[Plan, Report]:
-    """Plan ``src`` without modifying it. Also returns the preparation report."""
+def compute_plan(src: Path, namespace: str | None = None, ignore_gaps: Sequence[str] = ()) -> tuple[Plan, Report]:
+    """Plan ``src`` without modifying it. Also returns the preparation report.
+
+    Required cells in columns matching one of the ``ignore_gaps`` patterns (e.g. ``SeMPyRO_*``) are not listed as gaps,
+    for instance because the artifact that needs them is not generated yet. They are counted in the plan.
+    """
     src = Path(src)
     report = Report()
     original = load_source(src, report)
@@ -187,9 +195,16 @@ def compute_plan(src: Path, namespace: str | None = None) -> tuple[Plan, Report]
     keys = {name: _sheet_keys(name, original[old] if old else None, prepared[name]) for name, old in pairs}
     plan = Plan(src.name, content_hash, tool_version(), namespace or "")
     plan.edits = _edits(original, prepared, report, pairs, keys)
-    plan.gaps = _gaps(report, keys)
+    gaps = _gaps(report, keys)
+    plan.gaps = [g for g in gaps if not _ignored(g.column, ignore_gaps)]
+    plan.ignored_gaps = len(gaps) - len(plan.gaps)
+    plan.ignored_columns = ", ".join(ignore_gaps)
     plan.issues = _issues(report, keys)
     return plan, report
+
+
+def _ignored(column: str, patterns: Sequence[str]) -> bool:
+    return any(fnmatch.fnmatchcase(column, pattern) for pattern in patterns)
 
 
 def _reason(message: str) -> str:
@@ -377,6 +392,8 @@ def write_plan(plan: Plan, path: Path, overwrite: bool = False) -> None:
         ("Namespace", plan.namespace),
         ("Edits", len(plan.edits)),
         ("Required gaps", len(plan.gaps)),
+        ("Ignored gap columns", plan.ignored_columns),
+        ("Ignored gaps", plan.ignored_gaps),
         ("Issues", len(plan.issues)),
     ]:
         summary.append([label, value])
@@ -457,8 +474,9 @@ class _Errors:
             return default
 
 
-def _read_summary(ws, errors: _Errors) -> tuple[str, str, str, str]:
-    """Source name, hash, tool version and namespace, found by label so the order of the rows does not matter."""
+def _read_summary(ws, errors: _Errors) -> tuple[str, str, str, str, str, int]:
+    """Source name, hash, tool version, namespace and ignored gaps, found by label so the order of the rows does not
+    matter."""
     summary = {_cell_text(r[0].value): r[1].value for r in ws.iter_rows(max_col=2) if r[0].value}
     source = _cell_text(summary.get("Source file"))
     digest = _cell_text(summary.get("Source content SHA-256")).lower()
@@ -469,7 +487,21 @@ def _read_summary(ws, errors: _Errors) -> tuple[str, str, str, str]:
             f"{SUMMARY}: 'Source content SHA-256' must be 64 hexadecimal characters, got {digest!r}."
         )
     tool = _cell_text(summary.get("Tool")).removeprefix("metadata-automation ")
-    return source, digest, tool, _cell_text(summary.get("Namespace"))
+    ignored_gaps = errors.check(
+        SUMMARY,
+        "Ignored gaps",
+        lambda v: 0 if _cell_text(v) == "" else _whole_number(v, 0),
+        summary.get("Ignored gaps"),
+        0,
+    )
+    return (
+        source,
+        digest,
+        tool,
+        _cell_text(summary.get("Namespace")),
+        _cell_text(summary.get("Ignored gap columns")),
+        ignored_gaps,
+    )
 
 
 def _read_edit(row: int, values: dict, errors: _Errors) -> tuple[int, Edit]:
