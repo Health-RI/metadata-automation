@@ -34,7 +34,7 @@ RENAME_SHEET = "rename sheet"
 ADD_COLUMN = "add column"
 ADD_ROW = "add row"
 SET_CELL = "set cell"
-_KIND_ORDER = [RENAME_SHEET, ADD_SHEET, ADD_COLUMN, ADD_ROW, SET_CELL]
+KIND_ORDER = [RENAME_SHEET, ADD_SHEET, ADD_COLUMN, ADD_ROW, SET_CELL]
 
 # Sheets whose rows are added by the preparation, keyed by this column.
 ADDED_ROW_KEYS = {"classes": "sheet_name", "prefixes": "prefix"}
@@ -302,7 +302,7 @@ def _edits(
         elif old_name != name:
             edits.append(Edit(RENAME_SHEET, name, old=old_name, new=name, reason=f"renamed from '{old_name}'"))
         edits += _sheet_edits(name, ws_old, ws_new, keys[name], reasons)
-    return sorted(edits, key=lambda e: _KIND_ORDER.index(e.kind))
+    return sorted(edits, key=lambda e: KIND_ORDER.index(e.kind))
 
 
 def _sheet_edits(name: str, ws_old, ws_new, keys: _SheetKeys, reasons: dict) -> list[Edit]:
@@ -541,8 +541,8 @@ def _required(value) -> str:
 
 
 def _kind(value) -> str:
-    if (kind := _cell_text(value).lower()) not in _KIND_ORDER:
-        raise ValueError(f"expected one of {', '.join(_KIND_ORDER)}, got {_cell_text(value)!r}.")
+    if (kind := _cell_text(value).lower()) not in KIND_ORDER:
+        raise ValueError(f"expected one of {', '.join(KIND_ORDER)}, got {_cell_text(value)!r}.")
     return kind
 
 
