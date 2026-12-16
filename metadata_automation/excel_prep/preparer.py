@@ -13,8 +13,6 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from openpyxl import load_workbook
-
 from metadata_automation.excel_prep.class_sheet import prepare_class_sheet
 from metadata_automation.excel_prep.columns import GENERAL_SHEETS
 from metadata_automation.excel_prep.dash import apply_dash_rules
@@ -30,7 +28,7 @@ from metadata_automation.excel_prep.structure import (
     prepare_classes_sheet,
     prepare_prefixes_sheet,
 )
-from metadata_automation.excel_prep.workbook import class_sheet_names
+from metadata_automation.excel_prep.workbook import class_sheet_names, load_source
 
 
 def prepare_workbook(
@@ -46,8 +44,8 @@ def prepare_workbook(
     src = Path(src)
     dst = resolve_output(src, dst, overwrite)
 
-    wb = load_workbook(src, rich_text=True)
     report = Report()
+    wb = load_source(src, report)
     prepare_in_memory(wb, namespace, report)
 
     if dst == src and drawing_sheets(src):

@@ -2,7 +2,10 @@
 
 import re
 from copy import copy
+from pathlib import Path
 
+from openpyxl import load_workbook
+from openpyxl.cell.cell import Cell
 from openpyxl.cell.rich_text import CellRichText
 from openpyxl.utils import get_column_letter
 from openpyxl.workbook import Workbook
@@ -14,6 +17,94 @@ NON_CLASS_SHEETS = ("Info", "User Guide", "prefixes", "classes")
 IRI_SUFFIX = "(IRI)"
 
 _CURIE = re.compile(r"^([A-Za-z_][\w.-]*):(?!//)(\S*)$")
+
+
+def load_source(path: Path, report: Report | None = None) -> Workbook:
+    """Load a metadata Excel as every command reads it: with rich text, and without values that are only links.
+
+    With ``report``, cells that only held a link and namespaces on 'prefixes' whose link points elsewhere are listed as
+    issues.
+    """
+    wb = load_workbook(path, rich_text=True)
+    _clear_link_only_values(wb, path, report)
+    if report is not None and "prefixes" in wb.sheetnames:
+        _check_namespace_links(wb["prefixes"], report)
+    return wb
+
+
+def _clear_link_only_values(wb: Workbook, path: Path, report: Report | None = None) -> None:
+    """Empty the cells of ``wb`` whose only content is a hyperlink; ``path`` is the file ``wb`` was loaded from.
+
+    openpyxl gives an empty cell that has a hyperlink the link target as its value. In Excel that cell is empty, so the
+    value is removed again and, with ``report``, listed as an issue; otherwise a stale link would count as a filled
+    cell, and saving would turn it into text.
+    """
+    linked = _linked_cells(wb)
+    if not linked:
+        return
+    stored = _stored_cells(path, list(linked))
+    for title, cells in linked.items():
+        ws = wb[title]
+        for cell in cells:
+            if (cell.row, cell.column) in stored[title]:
+                continue
+            cell.value = None
+            if report is not None:
+                report.issue(title, cell.row, _header(ws, cell.column), "hyperlink without text; read as empty")
+
+
+def _linked_cells(wb: Workbook) -> dict[str, list[Cell]]:
+    """Per sheet, the cells that have a hyperlink; sheets without any are left out."""
+    linked = {ws.title: [c for row in ws.iter_rows() for c in row if c.hyperlink is not None] for ws in wb.worksheets}
+    return {title: cells for title, cells in linked.items() if cells}
+
+
+def _stored_cells(path: Path, titles: list[str]) -> dict[str, set[tuple[int, int]]]:
+    """Coordinates of the cells that hold a value in the file; read-only mode does not read hyperlinks."""
+    wb = load_workbook(path, read_only=True)
+    try:
+        return {
+            title: {
+                (c.row, c.column) for row in wb[title].iter_rows() for c in row if getattr(c, "value", None) is not None
+            }
+            for title in titles
+        }
+    finally:
+        wb.close()
+
+
+def _header(ws: Worksheet, col: int) -> str:
+    value = ws.cell(row=1, column=col).value
+    return get_column_letter(col) if is_empty(value) else str(value).strip()
+
+
+def _check_namespace_links(ws: Worksheet, report: Report) -> None:
+    """A namespace whose hyperlink points elsewhere was probably edited as text only. Excel drops an empty '#'."""
+    col = headers(ws).get("namespace")
+    if col is None:
+        return
+    for row in range(2, ws.max_row + 1):
+        cell = ws.cell(row=row, column=col)
+        namespace = text(ws, row, col)
+        if cell.hyperlink is None or not namespace:
+            continue
+        link = (cell.hyperlink.target or "") + (f"#{cell.hyperlink.location}" if cell.hyperlink.location else "")
+        if link.rstrip("#") != namespace.rstrip("#"):
+            report.issue(ws.title, row, "namespace", f"hyperlink points to '{link}', not to the namespace")
+
+
+def last_data_row(ws: Worksheet) -> int:
+    """The lowest row with a non-empty cell in any column; 1 (the header) for a sheet without data."""
+    return max((c.row for row in ws.iter_rows(min_row=2) for c in row if not is_empty(c.value)), default=1)
+
+
+def keyless_rows(ws: Worksheet, cols: dict[str, int], key: str) -> list[int]:
+    """Rows below the header with data but an empty ``key`` cell."""
+    return [
+        r
+        for r in range(2, ws.max_row + 1)
+        if not text(ws, r, cols.get(key)) and any(not is_empty(c.value) for c in ws[r])
+    ]
 
 
 def class_sheet_names(wb: Workbook) -> list[str]:

@@ -8,7 +8,6 @@ never modified.
 import re
 from pathlib import Path
 
-from openpyxl import load_workbook
 from openpyxl.workbook import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
@@ -23,6 +22,7 @@ from metadata_automation.excel_prep.titles import check_titles
 from metadata_automation.excel_prep.workbook import (
     class_sheet_names,
     headers,
+    load_source,
     property_rows,
     set_value,
     split_iri_suffix,
@@ -44,8 +44,8 @@ def derive_fdp_workbook(src: Path, dst: Path, namespace: str | None = None, over
         raise ValueError("An output path is required; the FDP variant is never written in place.")
     dst = resolve_output(src, Path(dst), overwrite)
 
-    wb = load_workbook(src, rich_text=True)
     report = Report()
+    wb = load_source(src, report)
     model, untargeted = prepare_in_memory(wb, namespace, report, extra_sheets=FDP_SHEETS)
     if not untargeted:
         apply_fdp_rules(wb, model, report)
