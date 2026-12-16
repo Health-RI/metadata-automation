@@ -837,7 +837,10 @@ def plan_excel(input_excel: str, output_plan: str | None, namespace: str | None,
 @click.option(
     "--ignore-source-hash",
     is_flag=True,
-    help="Apply although the Excel changed since the plan was made. Each edit is still matched and checked.",
+    help=(
+        "Apply although the Excel changed since the plan was made, or has another name. Each edit is still "
+        "matched and checked, and gap values are only written into empty cells."
+    ),
 )
 @click.option(
     "--log",

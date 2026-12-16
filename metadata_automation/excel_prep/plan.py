@@ -73,7 +73,7 @@ class Edit:
     occurrence: int = 1
     column: str = ""
     old: str = ""
-    new: str = ""
+    new: str | int | float = ""
     reason: str = ""
     row: int | None = None
     apply: bool = True
@@ -87,7 +87,7 @@ class Gap:
     key: str
     occurrence: int
     column: str
-    value: str = ""
+    value: str | int | float = ""
     row: int | None = None
 
 
@@ -482,7 +482,7 @@ def _read_edit(row: int, values: dict, errors: _Errors) -> tuple[int, Edit]:
         occurrence=errors.check(where, "Occurrence", _occurrence, values["Occurrence"], default=1),
         column=_cell_text(values["Column"]),
         old=_cell_text(values["Current value"]),
-        new=_cell_text(values["Proposed value"]),
+        new=_typed(values["Proposed value"]),
         reason=_cell_text(values["Reason"]),
         row=errors.check(where, "Row", _row_number, values["Row"]),
         apply=errors.check(where, "Apply", _apply, values["Apply"], default=False),
@@ -501,7 +501,7 @@ def _read_gap(row: int, values: dict, errors: _Errors) -> tuple[int, Gap]:
         key=errors.check(where, "Key", _required, values["Key"], default=""),
         occurrence=errors.check(where, "Occurrence", _occurrence, values["Occurrence"], default=1),
         column=errors.check(where, "Column", _required, values["Column"], default=""),
-        value=_cell_text(values["Value to apply"]),
+        value=_typed(values["Value to apply"]),
         row=errors.check(where, "Row", _row_number, values["Row"]),
     )
     return row, gap
@@ -532,6 +532,13 @@ def _cell_text(value) -> str:
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return str(value).strip()
+
+
+def _typed(value) -> str | int | float:
+    """A value to write as typed: a number stays a number (0 included), anything else is text."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return _cell_text(value)
+    return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
 def _required(value) -> str:

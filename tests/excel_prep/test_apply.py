@@ -4,14 +4,14 @@ import shutil
 
 import pytest
 from openpyxl import load_workbook
-from prep_helpers import CLASS_ANSWERS, answer_classes, cell, find_row, sha
+from prep_helpers import CLASS_ANSWERS, answer_classes, cell, find_row, set_cell, sha
 
 from metadata_automation.cli import apply_plan, plan_excel
 from metadata_automation.excel_prep.apply import PlanError
 from metadata_automation.excel_prep.apply import apply_plan as apply_plan_to_workbook
 from metadata_automation.excel_prep.plan import compute_plan, default_plan_path, write_plan
 from metadata_automation.excel_prep.preparer import prepare_workbook
-from metadata_automation.excel_prep.workbook import text
+from metadata_automation.excel_prep.workbook import headers, text
 
 
 def values(path):
@@ -138,6 +138,52 @@ class TestApply:
         plan, _ = compute_plan(answered)
         assert not any(g.key == key and g.column == "SeMPyRO_annotations_IRI" for g in plan.gaps)
 
+    def test_typed_numbers_are_written_as_numbers(self, answered):
+        _, plan_path = make_plan(answered)
+        wb, edits, rows = _edit_rows(plan_path, "set cell")
+        sheet, prop, column = (edits.cell(row=rows[0], column=c).value for c in (3, 4, 6))
+        edits.cell(row=rows[0], column=8).value = 0
+        key = _fill_first_gap(wb["Gaps"], "classes", "SeMPyRO_annotations_IRI", 2)
+        wb.save(plan_path)
+
+        apply_plan_to_workbook(answered, plan_path)
+
+        wb = load_workbook(answered)
+        ws = wb[sheet]
+        assert ws.cell(find_row(ws, "Property URI", prop), headers(ws)[column]).value == 0
+        classes = wb["classes"]
+        assert (
+            classes.cell(find_row(classes, "sheet_name", key), headers(classes)["SeMPyRO_annotations_IRI"]).value == 2
+        )
+
+    def test_new_prefix_is_added_below_a_row_without_prefix(self, answered, tmp_path):
+        wb = load_workbook(answered)
+        ws = wb["prefixes"]
+        row = find_row(ws, "prefix", "dct")
+        ws.delete_rows(row)
+        orphan = ws.max_row + 1
+        ws.cell(row=orphan, column=headers(ws)["namespace"]).value = "http://purl.org/dc/terms/"
+        wb.save(answered)
+        expected = tmp_path / "expected.xlsx"
+        prepare_workbook(answered, expected)
+        _, plan_path = make_plan(answered)
+
+        apply_plan_to_workbook(answered, plan_path)
+
+        assert values(answered) == values(expected)
+        ws = load_workbook(answered)["prefixes"]
+        assert find_row(ws, "prefix", "dct") > orphan
+        assert cell(ws, orphan, "prefix") == ""
+        assert cell(ws, orphan, "namespace") == "http://purl.org/dc/terms/"
+
+    def test_a_resaved_source_still_fits(self, answered):
+        _, plan_path = make_plan(answered)
+        wb = load_workbook(answered)
+        wb["Catalog"].column_dimensions["A"].width = 40
+        wb.save(answered)
+
+        apply_plan_to_workbook(answered, plan_path)
+
     def test_rows_inserted_after_planning_are_tolerated_when_the_hash_is_ignored(self, answered, tmp_path):
         expected = tmp_path / "expected.xlsx"
         prepare_workbook(answered, expected)
@@ -162,7 +208,78 @@ class TestApply:
                 )
 
 
+def _fill_first_gap(gaps, sheet, column, value):
+    """Type ``value`` in the first gap of ``sheet`` / ``column``; returns its key."""
+    for r in range(2, gaps.max_row + 1):
+        if gaps.cell(row=r, column=1).value == sheet and gaps.cell(row=r, column=4).value == column:
+            gaps.cell(row=r, column=5).value = value
+            return gaps.cell(row=r, column=2).value
+    raise AssertionError(f"no gap in {sheet} / {column}")
+
+
+def _edit_rows(plan_path, kind):
+    wb = load_workbook(plan_path)
+    edits = wb["Edits"]
+    return wb, edits, [r for r in range(2, edits.max_row + 1) if edits.cell(row=r, column=2).value == kind]
+
+
 class TestRefusals:
+    @pytest.mark.parametrize("kind, column", [("add row", 8), ("add column", 8), ("add sheet", 7)])
+    def test_add_edits_take_no_value(self, source, kind, column):
+        _, plan_path = make_plan(source)
+        wb, edits, rows = _edit_rows(plan_path, kind)
+        edits.cell(row=rows[0], column=column).value = "https://w3id.org/dpv#"
+        wb.save(plan_path)
+        before = sha(source)
+
+        with pytest.raises(PlanError, match=f"'{kind}' takes no Current value or Proposed value"):
+            apply_plan_to_workbook(source, plan_path)
+        assert sha(source) == before
+
+    def test_gap_filled_in_the_source_since_planning_is_not_overwritten(self, answered):
+        _, plan_path = make_plan(answered)
+        wb = load_workbook(plan_path)
+        key = _fill_first_gap(wb["Gaps"], "classes", "SeMPyRO_annotations_IRI", "https://example.org/from-plan")
+        wb.save(plan_path)
+        wb = load_workbook(answered)
+        row = find_row(wb["classes"], "sheet_name", key)
+        set_cell(wb["classes"], row, "SeMPyRO_annotations_IRI", "https://example.org/data-team")
+        wb.save(answered)
+        before = sha(answered)
+
+        with pytest.raises(PlanError, match="filled with 'https://example.org/data-team' since the plan was made"):
+            apply_plan_to_workbook(answered, plan_path, check_hash=False)
+        assert sha(answered) == before
+
+    def test_gap_already_holding_the_typed_value_is_accepted(self, answered):
+        _, plan_path = make_plan(answered)
+        wb = load_workbook(plan_path)
+        key = _fill_first_gap(wb["Gaps"], "classes", "SeMPyRO_annotations_IRI", "https://example.org/x")
+        wb.save(plan_path)
+        wb = load_workbook(answered)
+        set_cell(
+            wb["classes"],
+            find_row(wb["classes"], "sheet_name", key),
+            "SeMPyRO_annotations_IRI",
+            "https://example.org/x",
+        )
+        wb.save(answered)
+
+        result = apply_plan_to_workbook(answered, plan_path, check_hash=False)
+
+        assert result.filled == [
+            f"classes / {key} / SeMPyRO_annotations_IRI: 'https://example.org/x' (already in the source)"
+        ]
+
+    def test_plan_for_another_file_is_refused(self, source, tmp_path):
+        _, plan_path = make_plan(source)
+        other = tmp_path / "other.xlsx"
+        shutil.copy(source, other)
+
+        with pytest.raises(PlanError, match="made from model.xlsx, not from other.xlsx"):
+            apply_plan_to_workbook(other, plan_path, keep_plan=True)
+        apply_plan_to_workbook(other, plan_path, check_hash=False, keep_plan=True)
+
     def test_changed_source_is_refused_and_nothing_is_written(self, answered):
         _, plan_path = make_plan(answered)
         wb = load_workbook(answered)

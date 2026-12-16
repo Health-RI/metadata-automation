@@ -360,11 +360,14 @@ class TestPlanFile:
         def numbers(wb):
             wb["Edits"].cell(row=2, column=5, value=2.0)
             wb["Gaps"].cell(row=2, column=5, value=1)
+            wb["Edits"].cell(row=3, column=8, value=0)
 
         _edit_plan(plan_file, numbers)
         loaded = read_plan(plan_file)
         assert loaded.edits[0].occurrence == 2
-        assert loaded.gaps[0].value == "1"
+        # Values to write keep their type, so a number is written as a number, and 0 is not read as empty.
+        assert loaded.gaps[0].value == 1
+        assert loaded.edits[1].new == 0
 
     def test_set_cell_edits_need_a_key_and_column(self, plan_file):
         def blank(wb):

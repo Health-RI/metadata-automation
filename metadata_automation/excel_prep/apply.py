@@ -8,7 +8,6 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from openpyxl import load_workbook
 from openpyxl.workbook import Workbook
 
 from metadata_automation.excel_prep.columns import SHEET_COLUMNS
@@ -24,7 +23,7 @@ from metadata_automation.excel_prep.plan import (
     Plan,
     read_plan,
     row_key,
-    source_hash,
+    workbook_hash,
 )
 from metadata_automation.excel_prep.preparer import resolve_output, save_workbook
 from metadata_automation.excel_prep.report import Report
@@ -32,9 +31,10 @@ from metadata_automation.excel_prep.structure import add_general_sheets
 from metadata_automation.excel_prep.workbook import (
     NON_CLASS_SHEETS,
     copy_column_format,
-    data_rows,
     ensure_columns,
     headers,
+    last_data_row,
+    load_source,
     text,
 )
 
@@ -82,21 +82,21 @@ def apply_plan(
 ) -> ApplyResult:
     """Apply the plan at ``plan_path`` to ``src``, in place or to ``dst``.
 
-    With ``check_hash`` False the source may have changed since the plan was made, for instance by rows being added
-    or sorted; every edit is then still matched on its key and checked against the value it expected.
+    The source must be the file the plan was made from: same name and same content (see ``workbook_hash``). With
+    ``check_hash`` False it may have changed since the plan was made, for instance by rows being added or sorted; every
+    edit is then still matched on its key and checked against the value it expected, and a gap value is only written
+    into a cell that is still empty.
 
     Raises:
         PlanError: When the plan was made from another source, or an edit does not fit. Nothing is written then.
     """
     src, plan_path = Path(src), Path(plan_path)
     plan = read_plan(plan_path)
-    if check_hash and plan.source_hash != source_hash(src):
-        raise PlanError(
-            [f"{src.name} changed since the plan was made; run plan-excel again, or pass --ignore-source-hash."]
-        )
     dst = resolve_output(src, dst, overwrite)
+    wb = load_source(src)
+    if check_hash:
+        _check_source(src, wb, plan)
 
-    wb = load_workbook(src, rich_text=True)
     result = ApplyResult()
     problems: list[str] = []
     _apply_edits(wb, plan, result, problems)
@@ -115,6 +115,15 @@ def apply_plan(
         plan_path.unlink()
         result.issues.append(f"deleted {plan_path.name}")
     return result
+
+
+def _check_source(src: Path, wb: Workbook, plan: Plan) -> None:
+    """The plan must have been made from this file: the same name and the same cell values."""
+    hint = "run plan-excel again, or pass --ignore-source-hash."
+    if plan.source_name != src.name:
+        raise PlanError([f"the plan was made from {plan.source_name}, not from {src.name}; {hint}"])
+    if plan.source_hash != workbook_hash(wb):
+        raise PlanError([f"{src.name} changed since the plan was made; {hint}"])
 
 
 def _apply_edits(wb: Workbook, plan: Plan, result: ApplyResult, problems: list[str]) -> None:
@@ -142,6 +151,12 @@ def _label(e: Edit) -> str:
 
 def _apply_edit(wb: Workbook, edit: Edit) -> str | None:
     """Apply one edit; returns why it does not fit, or None."""
+    if edit.kind in _ADDS and (_given(edit.old) or _given(edit.new)):
+        what = {ADD_SHEET: "the sheet", ADD_COLUMN: "the column", ADD_ROW: "the row with its key"}[edit.kind]
+        return (
+            f"'{edit.kind}' takes no Current value or Proposed value, it adds {what}; "
+            "clear them, and fill a value in on the Gaps sheet or in the Excel after applying"
+        )
     if edit.kind == RENAME_SHEET:
         return _rename(wb, edit)
     if edit.kind == ADD_SHEET:
@@ -183,14 +198,21 @@ def _add_column(ws, column: str) -> None:
         copy_column_format(ws, 1, cols[column])
 
 
+_ADDS = frozenset({ADD_SHEET, ADD_COLUMN, ADD_ROW})
+
+
+def _given(value) -> bool:
+    return value not in (None, "")
+
+
 def _add_row(ws, edit: Edit) -> str | None:
+    """Write the key below the last row with data in any column, as the preparation does."""
     cols = headers(ws)
     if edit.column not in cols:
         return f"column '{edit.column}' does not exist"
     if locate_row(ws, cols, edit.key, 1) is not None:
         return f"a row with key '{edit.key}' already exists"
-    rows = data_rows(ws, cols, (edit.column,))
-    ws.cell(row=max(rows, default=1) + 1, column=cols[edit.column], value=edit.new)
+    ws.cell(row=last_data_row(ws) + 1, column=cols[edit.column], value=edit.key)
     return None
 
 
@@ -200,29 +222,56 @@ def locate_row(ws, cols: dict[str, int], key: str, occurrence: int) -> int | Non
     return matches[occurrence - 1] if 0 < occurrence <= len(matches) else None
 
 
-def _set_cell(ws, key: str, occurrence: int, column: str, value: str, expected: str | None) -> str | None:
+def _locate_cell(ws, key: str, occurrence: int, column: str) -> tuple[int, int] | str:
+    """Row and column of the cell, or why it cannot be found."""
     cols = headers(ws)
     if column not in cols:
         return f"column '{column}' does not exist in '{ws.title}'"
     row = locate_row(ws, cols, key, occurrence)
     if row is None:
         return f"no row with key '{key}' (occurrence {occurrence}) in '{ws.title}'"
-    current = text(ws, row, cols[column])
-    if expected is not None and current != expected:
+    return row, cols[column]
+
+
+def _set_cell(ws, key: str, occurrence: int, column: str, value, expected) -> str | None:
+    """Write ``value`` when the cell still holds ``expected``; returns why it does not fit, or None.
+
+    ``value`` is written as typed in the plan: a number stays a number and 0 is kept; only an empty value clears the
+    cell.
+    """
+    cell = _locate_cell(ws, key, occurrence, column)
+    if isinstance(cell, str):
+        return cell
+    current = text(ws, *cell)
+    expected = "" if expected is None else str(expected).strip()
+    if current != expected:
         return f"current value is '{current}', the plan expected '{expected}'"
-    ws.cell(row=row, column=cols[column], value=value or None)
+    ws.cell(row=cell[0], column=cell[1]).value = value if _given(value) else None
     return None
 
 
 def _apply_gaps(wb: Workbook, plan: Plan, result: ApplyResult, problems: list[str]) -> None:
+    """Write the typed gap values into cells that are still empty, as the edits check their expected value.
+
+    A cell filled in the source since the plan was made is not overwritten: that is a problem, unless it already holds
+    the typed value.
+    """
     for gap in plan.gaps:
         label = f"{gap.sheet} / {gap.key} / {gap.column}"
-        if gap.value in ("", None):
+        if not _given(gap.value):
             result.open_gaps.append(label)
             continue
         if gap.sheet not in wb.sheetnames:
             problems.append(f"{label}: sheet '{gap.sheet}' does not exist")
-        elif error := _set_cell(wb[gap.sheet], gap.key, gap.occurrence, gap.column, str(gap.value), expected=None):
-            problems.append(f"{label}: {error}")
+            continue
+        ws = wb[gap.sheet]
+        cell = _locate_cell(ws, gap.key, gap.occurrence, gap.column)
+        if isinstance(cell, str):
+            problems.append(f"{label}: {cell}")
+        elif (current := text(ws, *cell)) == str(gap.value).strip():
+            result.filled.append(f"{label}: '{gap.value}' (already in the source)")
+        elif current:
+            problems.append(f"{label}: the cell was filled with '{current}' since the plan was made; expected it empty")
         else:
+            ws.cell(row=cell[0], column=cell[1]).value = gap.value
             result.filled.append(f"{label}: '{gap.value}'")
