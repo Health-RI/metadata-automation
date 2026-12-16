@@ -4,7 +4,7 @@ import shutil
 
 import pytest
 from openpyxl import Workbook, load_workbook
-from prep_helpers import CLASS_ANSWERS, answer_classes, fill_reported_gaps, sha
+from prep_helpers import CLASS_ANSWERS, answer_classes, fill_reported_gaps, find_row, sha
 
 from metadata_automation.cli import plan_excel
 from metadata_automation.excel_prep import plan as plan_module
@@ -18,10 +18,13 @@ from metadata_automation.excel_prep.plan import (
     Gap,
     IssueRow,
     Plan,
+    _sheet_edits,
+    _sheet_keys,
     compute_plan,
     default_plan_path,
     read_plan,
     row_key,
+    source_hash,
     write_plan,
 )
 from metadata_automation.excel_prep.preparer import prepare_in_memory, prepare_workbook
@@ -79,7 +82,20 @@ class TestComputePlan:
     def test_summary_identifies_the_source(self, source):
         plan, _ = compute_plan(source)
         assert plan.source_name == "model.xlsx"
-        assert plan.source_hash == sha(source)
+        assert plan.source_hash == source_hash(source)
+
+    def test_source_hash_is_of_the_content_not_the_bytes(self, source, tmp_path):
+        before = source_hash(source)
+        resaved = tmp_path / "resaved.xlsx"
+        wb = load_workbook(source)
+        wb["Catalog"].column_dimensions["A"].width = 40
+        wb.save(resaved)
+        assert sha(resaved) != sha(source)
+        assert source_hash(resaved) == before
+
+        wb["Catalog"]["A2"] = "changed by the data team"
+        wb.save(resaved)
+        assert source_hash(resaved) != before
 
     def test_structural_edits_for_a_plain_workbook(self, source):
         plan, _ = compute_plan(source)
@@ -95,10 +111,34 @@ class TestComputePlan:
         added = {e.column for e in plan.edits if e.kind == ADD_COLUMN and e.sheet == "Catalog"}
         assert {"SHACL_sh:node", "SeMPyRO_range"} <= added
 
-    def test_added_row_carries_its_key_value(self, source):
+    def test_added_row_is_its_key_and_has_no_values(self, source):
         plan, _ = compute_plan(source)
         row = next(e for e in plan.edits if e.kind == ADD_ROW and e.key == "Dataset")
-        assert (row.column, row.new) == ("sheet_name", "Dataset")
+        assert (row.column, row.old, row.new) == ("sheet_name", "", "")
+
+    def test_add_edits_have_no_current_or_proposed_value(self, source):
+        plan, _ = compute_plan(source)
+        added = [e for e in plan.edits if e.kind in (ADD_SHEET, ADD_COLUMN, ADD_ROW)]
+        assert added
+        assert all((e.old, e.new) == ("", "") for e in added)
+
+    def test_new_prefix_goes_below_a_row_without_prefix_which_is_an_issue(self, prepared):
+        wb = load_workbook(prepared)
+        ws = wb["prefixes"]
+        row = find_row(ws, "prefix", "dct")
+        ws.cell(row=row, column=headers(ws)["prefix"]).value = None
+        ws.cell(row=row, column=headers(ws)["namespace"]).value = "http://purl.org/dc/terms/"
+        last = ws.max_row
+        ws.cell(row=last + 1, column=headers(ws)["namespace"], value="https://example.org/no-prefix#")
+        wb.save(prepared)
+
+        plan, _ = compute_plan(prepared)
+
+        added = next(e for e in plan.edits if e.kind == ADD_ROW and e.key == "dct")
+        assert added.row == last + 2
+        assert not [e for e in plan.edits if e.kind == SET_CELL and e.sheet == "prefixes"]
+        flagged = {i.key for i in plan.issues if i.sheet == "prefixes" and "no prefix" in i.message}
+        assert flagged == {f"row {row}", f"row {last + 1}"}
 
     def test_cell_edits_name_the_property_and_the_reason(self, prepared):
         wb = load_workbook(prepared)
@@ -202,6 +242,24 @@ class TestComputePlan:
     def test_issues_alone_leave_the_plan_empty(self):
         plan = Plan("m.xlsx", "0" * 64, "1", issues=[IssueRow("classes", "Catalog", "x", "note")])
         assert plan.is_empty
+
+    def test_current_value_is_read_from_the_source_row_with_the_same_key(self):
+        old = Workbook().active
+        old.title = "Thing"
+        for values in (["Property URI", "Range"], ["ex:a", "xsd:string"], ["ex:b", "ex:Old"], ["ex:b", "ex:Second"]):
+            old.append(values)
+        new = Workbook().active
+        new.title = "Thing"
+        for values in (["Property URI", "Range"], ["ex:b", "ex:New"], ["ex:a", "xsd:string"], ["ex:b", "ex:Second"]):
+            new.append(values)
+
+        keys = _sheet_keys("Thing", old, new)
+        edits = _sheet_edits("Thing", old, new, keys, {})
+
+        assert keys.source_rows == {2: 3, 3: 2, 4: 4}
+        assert [(e.kind, e.key, e.occurrence, e.old, e.new) for e in edits] == [
+            (SET_CELL, "ex:b", 1, "ex:Old", "ex:New")
+        ]
 
     def test_case_variant_of_a_general_sheet_is_a_rename(self, source):
         wb = load_workbook(source)
@@ -332,7 +390,7 @@ class TestPlanFile:
             wb["Summary"].cell(row=2, column=2).value = None
 
         _edit_plan(plan_file, clear_hash)
-        with pytest.raises(ValueError, match="Source SHA-256"):
+        with pytest.raises(ValueError, match="Source content SHA-256"):
             read_plan(plan_file)
 
     def test_summary_is_read_by_label(self, plan_file):

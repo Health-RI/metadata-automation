@@ -121,6 +121,8 @@ A duplicate `sheet_name` or `SHACL_target_ontology_name` in `classes` stops the 
 Steps:
 - Adds the `prefixes` and `classes` sheets if missing, a `classes` row per class sheet, and all `SHACL_*` and `SeMPyRO_*` columns.
 - Adds every prefix used in the workbook to `prefixes`; unknown namespaces are left empty.
+- New rows in `prefixes` and `classes` go below the last row with data in any column. A row with data but no `prefix` (or `sheet_name`) is not read and is reported; it is never filled with a new key.
+- A cell that only holds a hyperlink, without text, is read as empty and reported (openpyxl would otherwise read the link target as its value). A namespace in `prefixes` whose hyperlink points to another address is reported. `plan-excel`, `check-excel` and `apply-plan` read the Excel the same way.
 - Once every class has a `SHACL_target_ontology_name`:
   - A range that is a class of the model and not suffixed `(IRI)` gets its shape (`{class_URI}Shape`) in `SHACL_sh:node`, e.g. `hri:AgentShape`; a differing value is overwritten. This needs the class's `class_URI` (filled in, or derived with `-n`); without it `SHACL_sh:node` stays empty and no DASH values are set for the range.
   - Any other range that is a prefixed name (CURIE) and not a literal (`rdfs:Literal` or an `xsd` datatype) gets `(IRI)` appended. Values without a prefix and full IRIs are left as they are; the prefix check reports values without a prefix and full IRIs that could be a CURIE.
@@ -175,12 +177,12 @@ Runs the steps of `prepare-excel` on an in-memory copy and writes the difference
 
 | Sheet | Contents |
 |---|---|
-| `Summary` | Source file name and SHA-256, tool version, namespace, counts. |
-| `Edits` | One row per change: kind (`add sheet`, `rename sheet`, `add column`, `add row`, `set cell`), sheet, key, column, current and proposed value, reason, and `Apply` (default `yes`). Set `Apply` to `no` to skip a change, or edit the proposed value. |
+| `Summary` | Source file name and the SHA-256 of its content (sheet names and cell values, so saving the file again or changing only formatting keeps it), tool version, namespace, counts. |
+| `Edits` | One row per change: kind (`add sheet`, `rename sheet`, `add column`, `add row`, `set cell`), sheet, key, column, current and proposed value, reason, and `Apply` (default `yes`). Set `Apply` to `no` to skip a change, or edit the proposed value of a `set cell`. Current and proposed value are only filled for `set cell` and `rename sheet`: an `add` edit adds the row with its key, the column or the sheet, and has no value to change. |
 | `Gaps` | Required cells that cannot be computed, with an empty `Value to apply`. |
 | `Issues` | Findings that need a decision, such as a differing existing value or a prefix problem. Informational. |
 
-Rows are identified by sheet and key, not by row number: the key is the property URI (or `label: {label}` without one), the sheet name in `classes` and the prefix in `prefixes`. When a key occurs more than once in a sheet, `Occurrence` tells which one. A plan therefore survives rows being inserted or sorted in the source.
+Rows are identified by sheet and key, not by row number: the key is the property URI (or `label: {label}` without one), the sheet name in `classes` and the prefix in `prefixes`. When a key occurs more than once in a sheet, `Occurrence` tells which one. The current value of a cell is also read from the source row with that key and occurrence. A plan therefore survives rows being inserted or sorted in the source.
 
 When a plan is read back, `Apply` must be `yes`/`y`/`true`/`1` or `no`/`n`/`false`/`0`, `Occurrence` a whole number of at least 1 and `Row` blank or at least 2. All problems are reported together, with their sheet and row.
 

@@ -6,8 +6,11 @@ required cells that cannot be computed. Rows are identified by sheet and key (th
 
 Plan workbook:
 
-- ``Summary``: source name and hash, tool version, counts. ``apply-plan`` refuses a plan made from another source.
-- ``Edits``: one row per change, with ``Apply`` (default yes) and the proposed value, both editable.
+- ``Summary``: source name and content hash, tool version, counts. ``apply-plan`` refuses a plan made from another
+  source.
+- ``Edits``: one row per change, with ``Apply`` (default yes) and, for ``set cell``, the proposed value, both
+  editable. ``Current value`` and ``Proposed value`` are only filled for ``set cell`` and ``rename sheet``: what an
+  ``add`` edit adds is its key, column or sheet.
 - ``Gaps``: required cells that cannot be computed, with an empty ``Value to apply`` to fill in.
 - ``Issues``: findings that need a decision. Informational.
 """
@@ -24,7 +27,7 @@ from openpyxl.utils import get_column_letter
 
 from metadata_automation.excel_prep.preparer import prepare_in_memory
 from metadata_automation.excel_prep.report import Cell, Report
-from metadata_automation.excel_prep.workbook import headers, text
+from metadata_automation.excel_prep.workbook import headers, load_source, text
 
 ADD_SHEET = "add sheet"
 RENAME_SHEET = "rename sheet"
@@ -58,7 +61,11 @@ ISSUE_COLUMNS = ["Sheet", "Key", "Column", "Message"]
 
 @dataclass(frozen=True)
 class Edit:
-    """One change to the source. ``old`` and ``new`` are only used by ``set cell``; ``old`` is the expected value."""
+    """One change to the source.
+
+    ``old`` and ``new`` are only used by ``set cell`` (``old`` is the expected value) and ``rename sheet``; an ``add``
+    edit adds its ``key`` (row), ``column`` or ``sheet``.
+    """
 
     kind: str
     sheet: str
@@ -114,7 +121,23 @@ class Plan:
 
 
 def source_hash(path: Path) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    """SHA-256 of the content of the Excel at ``path``; see ``workbook_hash``."""
+    return workbook_hash(load_source(path))
+
+
+def workbook_hash(wb: Workbook) -> str:
+    """SHA-256 of the sheet names and cell values, in order.
+
+    Saving the file again or changing only its formatting keeps the hash; the plan only concerns values.
+    """
+    digest = hashlib.sha256()
+    for ws in wb.worksheets:
+        digest.update(f"sheet\t{ws.title}\n".encode())
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.value is not None:
+                    digest.update(f"{cell.coordinate}\t{type(cell.value).__name__}\t{cell.value}\n".encode())
+    return digest.hexdigest()
 
 
 def tool_version() -> str:
@@ -132,6 +155,14 @@ def row_key(ws, row: int, cols: dict[str, int]) -> str:
     return f"row {row}"
 
 
+def rows_by_key(ws, cols: dict[str, int]) -> dict[str, list[int]]:
+    """For each key, its rows in sheet order: the n-th row is occurrence n."""
+    result: dict[str, list[int]] = {}
+    for row in range(2, ws.max_row + 1):
+        result.setdefault(row_key(ws, row, cols), []).append(row)
+    return result
+
+
 def occurrences(ws, cols: dict[str, int]) -> dict[int, int]:
     """For each row, how often its key occurred up to and including that row (1-based)."""
     seen: dict[str, int] = {}
@@ -146,14 +177,15 @@ def occurrences(ws, cols: dict[str, int]) -> dict[int, int]:
 def compute_plan(src: Path, namespace: str | None = None) -> tuple[Plan, Report]:
     """Plan ``src`` without modifying it. Also returns the preparation report."""
     src = Path(src)
-    original = load_workbook(src, rich_text=True)
-    prepared = load_workbook(src, rich_text=True)
     report = Report()
+    original = load_source(src, report)
+    prepared = load_source(src)
+    content_hash = workbook_hash(original)
     prepare_in_memory(prepared, namespace, report)
 
     pairs = _sheet_pairs(original, prepared)
     keys = {name: _sheet_keys(name, original[old] if old else None, prepared[name]) for name, old in pairs}
-    plan = Plan(src.name, source_hash(src), tool_version(), namespace or "")
+    plan = Plan(src.name, content_hash, tool_version(), namespace or "")
     plan.edits = _edits(original, prepared, report, pairs, keys)
     plan.gaps = _gaps(report, keys)
     plan.issues = _issues(report, keys)
@@ -185,42 +217,71 @@ def _sheet_pairs(original: Workbook, prepared: Workbook) -> list[tuple[str, str 
 
 @dataclass(frozen=True)
 class _SheetKeys:
-    """Key and occurrence of each row of a prepared sheet, as the source names it."""
+    """Key and occurrence of each row of a prepared sheet, as the source names it, and the source row it came from."""
 
     rows: dict[int, tuple[str, int]]
     added: frozenset[int]
+    source_rows: dict[int, int | None]
 
 
 def _sheet_keys(name: str, ws_old, ws_new) -> _SheetKeys:
-    """Existing rows are keyed by their source content, so a value the preparation changes cannot change the key.
+    """Match each prepared row to its source row by key and occurrence, not by row number.
 
-    Rows the preparation added do not exist in the source and are keyed by their prepared content.
+    Existing rows are keyed by their source content, so a value the preparation changes cannot change the key. Rows the
+    preparation added do not exist in the source and are keyed by their prepared content.
     """
     cols_new = headers(ws_new)
     cols_old = headers(ws_old) if ws_old is not None else {}
-    added = frozenset(_added_rows(name, ws_old, ws_new, cols_old, cols_new))
+    source_rows = _match_rows(ws_old, ws_new, cols_old, cols_new)
+    added = frozenset(_added_rows(name, ws_old, ws_new, cols_old, cols_new, source_rows))
     occ_new = occurrences(ws_new, cols_new)
     occ_old = occurrences(ws_old, cols_old) if ws_old is not None else {}
     rows = {}
     for row in range(2, ws_new.max_row + 1):
-        if row in added or row not in occ_old:
+        old = source_rows[row]
+        if row in added or old is None:
             rows[row] = (row_key(ws_new, row, cols_new), occ_new[row])
         else:
-            rows[row] = (row_key(ws_old, row, cols_old), occ_old[row])
-    return _SheetKeys(rows, added)
+            rows[row] = (row_key(ws_old, old, cols_old), occ_old[old])
+    return _SheetKeys(rows, added, source_rows)
 
 
-def _added_rows(name: str, ws_old, ws_new, cols_old: dict[str, int], cols_new: dict[str, int]) -> set[int]:
+def _match_rows(ws_old, ws_new, cols_old: dict[str, int], cols_new: dict[str, int]) -> dict[int, int | None]:
+    """The source row of each prepared row: the one with the same key and occurrence.
+
+    A prepared row whose key the source lacks (its key cell was filled by the preparation) falls back to the source row
+    with the same number, when no other row matched that one. None when there is no such source row.
+    """
+    new_rows = range(2, ws_new.max_row + 1)
+    if ws_old is None:
+        return dict.fromkeys(new_rows)
+    by_key = rows_by_key(ws_old, cols_old)
+    occ_new = occurrences(ws_new, cols_new)
+    matched: dict[int, int | None] = {}
+    for row in new_rows:
+        candidates = by_key.get(row_key(ws_new, row, cols_new), [])
+        matched[row] = candidates[occ_new[row] - 1] if occ_new[row] <= len(candidates) else None
+    taken = {old for old in matched.values() if old is not None}
+    for row in new_rows:
+        if matched[row] is None and row <= ws_old.max_row and row not in taken:
+            matched[row] = row
+            taken.add(row)
+    return matched
+
+
+def _added_rows(
+    name: str, ws_old, ws_new, cols_old: dict[str, int], cols_new: dict[str, int], source_rows: dict[int, int | None]
+) -> set[int]:
     """Rows whose key cell the preparation filled: empty or absent in the source, filled in the prepared copy."""
     key_column = ADDED_ROW_KEYS.get(name)
     if key_column not in cols_new:
         return set()
     old_col = cols_old.get(key_column)
-    old_rows = ws_old.max_row if ws_old is not None else 0
     return {
         row
         for row in range(2, ws_new.max_row + 1)
-        if text(ws_new, row, cols_new[key_column]) and not (row <= old_rows and text(ws_old, row, old_col))
+        if text(ws_new, row, cols_new[key_column])
+        and (source_rows[row] is None or not text(ws_old, source_rows[row], old_col))
     }
 
 
@@ -263,7 +324,6 @@ def _sheet_edits(name: str, ws_old, ws_new, keys: _SheetKeys, reasons: dict) -> 
                     name,
                     key=key,
                     column=key_column,
-                    new=text(ws_new, row, cols_new[key_column]),
                     reason=reasons.get((name, row, key_column), "added row"),
                     row=row,
                 )
@@ -272,7 +332,11 @@ def _sheet_edits(name: str, ws_old, ws_new, keys: _SheetKeys, reasons: dict) -> 
             if added and column == key_column:
                 continue
             new = text(ws_new, row, col)
-            old = "" if added or column not in cols_old else text(ws_old, row, cols_old[column])
+            source_row = keys.source_rows[row]
+            if added or source_row is None or column not in cols_old:
+                old = ""
+            else:
+                old = text(ws_old, source_row, cols_old[column])
             if new != old:
                 reason = reasons.get((name, row, column), "computed value")
                 edits.append(Edit(SET_CELL, name, key, occurrence, column, old, new, reason, row))
@@ -308,7 +372,7 @@ def write_plan(plan: Plan, path: Path, overwrite: bool = False) -> None:
     summary.title = SUMMARY
     for label, value in [
         ("Source file", plan.source_name),
-        ("Source SHA-256", plan.source_hash),
+        ("Source content SHA-256", plan.source_hash),
         ("Tool", f"metadata-automation {plan.tool_version}"),
         ("Namespace", plan.namespace),
         ("Edits", len(plan.edits)),
@@ -318,7 +382,10 @@ def write_plan(plan: Plan, path: Path, overwrite: bool = False) -> None:
         summary.append([label, value])
     summary.append([])
     summary.append(
-        ["Set Apply to no to skip an edit, or change a proposed value. Fill Value to apply on the Gaps sheet."]
+        [
+            "Set Apply to no to skip an edit, or change the proposed value of a set cell edit. "
+            "Fill Value to apply on the Gaps sheet."
+        ]
     )
 
     _sheet(wb, EDITS, EDIT_COLUMNS, [_edit_row(e) for e in plan.edits])
@@ -394,11 +461,13 @@ def _read_summary(ws, errors: _Errors) -> tuple[str, str, str, str]:
     """Source name, hash, tool version and namespace, found by label so the order of the rows does not matter."""
     summary = {_cell_text(r[0].value): r[1].value for r in ws.iter_rows(max_col=2) if r[0].value}
     source = _cell_text(summary.get("Source file"))
-    digest = _cell_text(summary.get("Source SHA-256")).lower()
+    digest = _cell_text(summary.get("Source content SHA-256")).lower()
     if not source:
         errors.messages.append(f"{SUMMARY}: 'Source file' is missing.")
     if not _SHA256.fullmatch(digest):
-        errors.messages.append(f"{SUMMARY}: 'Source SHA-256' must be 64 hexadecimal characters, got {digest!r}.")
+        errors.messages.append(
+            f"{SUMMARY}: 'Source content SHA-256' must be 64 hexadecimal characters, got {digest!r}."
+        )
     tool = _cell_text(summary.get("Tool")).removeprefix("metadata-automation ")
     return source, digest, tool, _cell_text(summary.get("Namespace"))
 

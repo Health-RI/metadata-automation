@@ -17,6 +17,8 @@ from metadata_automation.excel_prep.workbook import (
     ensure_columns,
     headers,
     is_empty,
+    keyless_rows,
+    last_data_row,
     parse_bool,
     text,
 )
@@ -125,7 +127,7 @@ def _independence(name: str, raw, independent: bool | None) -> str:
 
 
 def _class_rows(ws: Worksheet, cols: dict[str, int], sheets: list[str], report: Report) -> dict[str, int]:
-    """Map class sheets to their 'classes' row, adding rows for missing sheets."""
+    """Map class sheets to their 'classes' row, adding rows for missing sheets below the last row with data."""
     rows = {text(ws, r, cols["sheet_name"]): r for r in data_rows(ws, cols, ("sheet_name",))}
     for name, row in rows.items():
         if name not in sheets:
@@ -133,7 +135,8 @@ def _class_rows(ws: Worksheet, cols: dict[str, int], sheets: list[str], report: 
             reason = "is not a class sheet" if general else "does not exist"
             report.issue("classes", row, "sheet_name", f"sheet '{name}' {reason}")
 
-    next_row = max(rows.values(), default=1) + 1
+    _report_keyless_rows(ws, cols, "sheet_name", report)
+    next_row = last_data_row(ws) + 1
     for name in sheets:
         if name not in rows:
             ws.cell(row=next_row, column=cols["sheet_name"], value=name)
@@ -144,16 +147,26 @@ def _class_rows(ws: Worksheet, cols: dict[str, int], sheets: list[str], report: 
 
 
 def prepare_prefixes_sheet(wb: Workbook, report: Report) -> None:
-    """Add a row, without namespace, for every used prefix that is not registered."""
+    """Add a row, without namespace, for every used prefix that is not registered.
+
+    New rows go below the last row with data, also below a row without a prefix, which is reported.
+    """
     ws = wb["prefixes"]
     cols, added = ensure_columns(ws, PREFIXES_COLUMNS, report)
     if added:
         report.change("prefixes", None, None, f"added columns {', '.join(added)}")
     rows = data_rows(ws, cols, ("prefix",))
     registered = {text(ws, r, cols["prefix"]) for r in rows}
-    next_row = max(rows, default=1) + 1
+    _report_keyless_rows(ws, cols, "prefix", report)
+    next_row = last_data_row(ws) + 1
     for prefix in sorted(used_prefixes(wb)):
         if prefix not in registered:
             ws.cell(row=next_row, column=cols["prefix"], value=prefix)
             report.change("prefixes", next_row, "prefix", f"added '{prefix}' (namespace unknown)")
             next_row += 1
+
+
+def _report_keyless_rows(ws: Worksheet, cols: dict[str, int], key: str, report: Report) -> None:
+    """A row with data but no key is not read; rows are added below it rather than filling it."""
+    for row in keyless_rows(ws, cols, key):
+        report.issue(ws.title, row, key, f"row has data but no {key}; it is not read, and new rows are added below it")
