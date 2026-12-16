@@ -5,6 +5,7 @@ from copy import copy
 from pathlib import Path
 
 from openpyxl import load_workbook
+from openpyxl.cell.cell import Cell
 from openpyxl.cell.rich_text import CellRichText
 from openpyxl.utils import get_column_letter
 from openpyxl.workbook import Workbook
@@ -21,16 +22,26 @@ _CURIE = re.compile(r"^([A-Za-z_][\w.-]*):(?!//)(\S*)$")
 def load_source(path: Path, report: Report | None = None) -> Workbook:
     """Load a metadata Excel as every command reads it: with rich text, and without values that are only links.
 
-    openpyxl gives an empty cell that has a hyperlink the link target as its value. In Excel that cell is empty, so the
-    value is removed again and, with ``report``, listed as an issue; otherwise a stale link would count as a filled
-    cell, and saving would turn it into text. With ``report``, a namespace on 'prefixes' whose link points elsewhere is
-    listed as well.
+    With ``report``, cells that only held a link and namespaces on 'prefixes' whose link points elsewhere are listed as
+    issues.
     """
     wb = load_workbook(path, rich_text=True)
-    linked = {ws.title: [c for row in ws.iter_rows() for c in row if c.hyperlink is not None] for ws in wb.worksheets}
-    linked = {title: cells for title, cells in linked.items() if cells}
+    _clear_link_only_values(wb, path, report)
+    if report is not None and "prefixes" in wb.sheetnames:
+        _check_namespace_links(wb["prefixes"], report)
+    return wb
+
+
+def _clear_link_only_values(wb: Workbook, path: Path, report: Report | None = None) -> None:
+    """Empty the cells of ``wb`` whose only content is a hyperlink; ``path`` is the file ``wb`` was loaded from.
+
+    openpyxl gives an empty cell that has a hyperlink the link target as its value. In Excel that cell is empty, so the
+    value is removed again and, with ``report``, listed as an issue; otherwise a stale link would count as a filled
+    cell, and saving would turn it into text.
+    """
+    linked = _linked_cells(wb)
     if not linked:
-        return wb
+        return
     stored = _stored_cells(path, list(linked))
     for title, cells in linked.items():
         ws = wb[title]
@@ -40,9 +51,12 @@ def load_source(path: Path, report: Report | None = None) -> Workbook:
             cell.value = None
             if report is not None:
                 report.issue(title, cell.row, _header(ws, cell.column), "hyperlink without text; read as empty")
-    if report is not None and "prefixes" in linked:
-        _check_namespace_links(wb["prefixes"], report)
-    return wb
+
+
+def _linked_cells(wb: Workbook) -> dict[str, list[Cell]]:
+    """Per sheet, the cells that have a hyperlink; sheets without any are left out."""
+    linked = {ws.title: [c for row in ws.iter_rows() for c in row if c.hyperlink is not None] for ws in wb.worksheets}
+    return {title: cells for title, cells in linked.items() if cells}
 
 
 def _stored_cells(path: Path, titles: list[str]) -> dict[str, set[tuple[int, int]]]:
