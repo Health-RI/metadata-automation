@@ -34,7 +34,7 @@ RENAME_SHEET = "rename sheet"
 ADD_COLUMN = "add column"
 ADD_ROW = "add row"
 SET_CELL = "set cell"
-_KIND_ORDER = [RENAME_SHEET, ADD_SHEET, ADD_COLUMN, ADD_ROW, SET_CELL]
+KIND_ORDER = [RENAME_SHEET, ADD_SHEET, ADD_COLUMN, ADD_ROW, SET_CELL]
 
 # Sheets whose rows are added by the preparation, keyed by this column.
 ADDED_ROW_KEYS = {"classes": "sheet_name", "prefixes": "prefix"}
@@ -73,7 +73,7 @@ class Edit:
     occurrence: int = 1
     column: str = ""
     old: str = ""
-    new: str = ""
+    new: str | int | float = ""
     reason: str = ""
     row: int | None = None
     apply: bool = True
@@ -87,7 +87,7 @@ class Gap:
     key: str
     occurrence: int
     column: str
-    value: str = ""
+    value: str | int | float = ""
     row: int | None = None
 
 
@@ -302,7 +302,7 @@ def _edits(
         elif old_name != name:
             edits.append(Edit(RENAME_SHEET, name, old=old_name, new=name, reason=f"renamed from '{old_name}'"))
         edits += _sheet_edits(name, ws_old, ws_new, keys[name], reasons)
-    return sorted(edits, key=lambda e: _KIND_ORDER.index(e.kind))
+    return sorted(edits, key=lambda e: KIND_ORDER.index(e.kind))
 
 
 def _sheet_edits(name: str, ws_old, ws_new, keys: _SheetKeys, reasons: dict) -> list[Edit]:
@@ -482,7 +482,7 @@ def _read_edit(row: int, values: dict, errors: _Errors) -> tuple[int, Edit]:
         occurrence=errors.check(where, "Occurrence", _occurrence, values["Occurrence"], default=1),
         column=_cell_text(values["Column"]),
         old=_cell_text(values["Current value"]),
-        new=_cell_text(values["Proposed value"]),
+        new=_typed(values["Proposed value"]),
         reason=_cell_text(values["Reason"]),
         row=errors.check(where, "Row", _row_number, values["Row"]),
         apply=errors.check(where, "Apply", _apply, values["Apply"], default=False),
@@ -501,7 +501,7 @@ def _read_gap(row: int, values: dict, errors: _Errors) -> tuple[int, Gap]:
         key=errors.check(where, "Key", _required, values["Key"], default=""),
         occurrence=errors.check(where, "Occurrence", _occurrence, values["Occurrence"], default=1),
         column=errors.check(where, "Column", _required, values["Column"], default=""),
-        value=_cell_text(values["Value to apply"]),
+        value=_typed(values["Value to apply"]),
         row=errors.check(where, "Row", _row_number, values["Row"]),
     )
     return row, gap
@@ -534,6 +534,13 @@ def _cell_text(value) -> str:
     return str(value).strip()
 
 
+def _typed(value) -> str | int | float:
+    """A value to write as typed: a number stays a number (0 included), anything else is text."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return _cell_text(value)
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
 def _required(value) -> str:
     if not (result := _cell_text(value)):
         raise ValueError("required.")
@@ -541,8 +548,8 @@ def _required(value) -> str:
 
 
 def _kind(value) -> str:
-    if (kind := _cell_text(value).lower()) not in _KIND_ORDER:
-        raise ValueError(f"expected one of {', '.join(_KIND_ORDER)}, got {_cell_text(value)!r}.")
+    if (kind := _cell_text(value).lower()) not in KIND_ORDER:
+        raise ValueError(f"expected one of {', '.join(KIND_ORDER)}, got {_cell_text(value)!r}.")
     return kind
 
 
